@@ -1,0 +1,51 @@
+# ---- R ----
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+.Rapp.history
+*_cache/
+*_files/
+renv/library/
+renv/staging/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+*.egg-info/
+
+# ---- Workflow managers ----
+.snakemake/
+work/
+.nextflow*
+
+# ---- Large data / outputs (deposit in GEO instead) ----
+*.fastq
+*.fastq.gz
+*.fq.gz
+*.bam
+*.bam.bai
+*.sam
+*.cram
+*.bigwig
+*.bw
+*.bedgraph
+*.rds
+*.RData
+*.h5
+*.h5ad
+*.h5seurat
+*.loom
+*.mtx.gz
+*.tiff
+*.tif
+
+# ---- OS / editor ----
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
