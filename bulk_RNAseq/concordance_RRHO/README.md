@@ -47,12 +47,6 @@ python rna_rrho_concordance_analysis.py \
 | `rrho_permutation_null.csv` | Observed statistics vs the permutation null (empirical P, z-score) |
 | `rrho_permutation_null_raw.csv` | Statistics from every permutation |
 
-## Notes
-- The genome-wide maximum RRHO statistic (`max_neglog10p`) has a heavy-tailed null. Use the
-  quadrant overlap statistics for inference.
-- With small numbers of replicates, the number of distinct label permutations is limited;
-  empirical P values cannot fall below 1 / (number of distinct permutations + 1).
-
 ## Related
 - `../differential_expression/`: generation of the input DE tables
 - `../../ATACseq/concordance_RRHO/`: the matching concordance analysis for ATAC-seq
