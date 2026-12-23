@@ -1,6 +1,6 @@
 # Single-cell RNA-seq analysis
 
-Analysis code for the scRNA-seq data in Fig. 4J–O and fig. S6 of:
+Analysis code for the scRNA-seq data:
 
 Shaikh NM, Thulabandu V, *et al.* **Active repression of muscle fate preserves neural lineage identity during cerebellum development.** bioRxiv (2026). doi: [10.64898/2026.05.13.725001](https://doi.org/10.64898/2026.05.13.725001)
 
