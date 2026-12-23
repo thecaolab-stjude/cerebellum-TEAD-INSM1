@@ -1,0 +1,480 @@
+---
+title: "Single-cell RNA-seq analysis of P7 control, Tead1;2cKO, and Insm1cKO cerebella"
+output: html_document
+date: "2026-12-23"
+---
+
+<!--
+Analysis code for the scRNA-seq data in:
+"Active repression of muscle fate preserves neural lineage identity during cerebellum development"
+(Fig. 4J-O and fig. S6).
+
+Input: Seurat object exported from the Parse Biosciences Trailmaker cloud suite
+(73,789 cells across 10 samples after UMI, mitochondrial, and doublet filtering).
+
+Chunks labelled "OPTIONAL" generate exploratory or diagnostic outputs that are not
+shown in the publication. They do not modify any saved object and can be skipped by
+setting `run_optional <- FALSE` in the setup chunk.
+-->
+
+```{r SETUP AND PACKAGES}
+library(future)
+
+set.seed(1234)
+
+# Parallelisation settings for Seurat functions that support future-based parallelism
+plan(strategy = "multisession", workers = 15)
+options(parallelly.fork.enable = TRUE, future.globals.maxSize = +Inf, future.seed = TRUE)
+plan()
+
+# Python environment (Python 3.9.0) providing leidenalg for Leiden clustering (FindClusters, algorithm = 4)
+reticulate::use_virtualenv("renv")
+library(reticulate)
+
+library(Seurat)        # v4.4.0
+library(ggplot2)
+library(dplyr)         # recode()
+library(stringr)       # str_to_title() for human-to-mouse gene symbol case conversion
+library(RColorBrewer)  # colour scales for module score feature plots
+library(speckle)       # propeller() for differential cell-type proportion testing
+library(dittoSeq)      # getGenes()
+library(clustree)      # clustering-resolution trees (OPTIONAL chunks only)
+
+# Set to FALSE to skip exploratory/diagnostic chunks not required to reproduce published figures
+run_optional <- TRUE
+
+results_path <- "path/to/Results"
+setwd(results_path)
+knitr::opts_knit$set(root.dir = results_path)
+```
+
+
+```{r CONVERT ENSEMBL IDS TO GENE SYMBOLS}
+# The Parse-exported object uses Ensembl gene IDs as feature names. These are converted
+# to gene symbols using the annotation table stored in the object's misc slot. Ensembl IDs
+# are retained for genes without a corresponding symbol.
+scdata <- readRDS(paste0(dirname(results_path), "/Cerebellum_full_seurat.rds"))
+
+gene_annotations  <- scdata@misc$gene_annotations
+gene_name_mapping <- setNames(gene_annotations$name, rownames(gene_annotations))
+current_features  <- rownames(scdata@assays$RNA@counts)
+new_features      <- gene_name_mapping[current_features]
+new_features[is.na(new_features)] <- current_features[is.na(new_features)]
+
+rownames(scdata@assays$RNA@counts) <- new_features
+rownames(scdata@assays$RNA@data)   <- new_features
+
+# Apply the same conversion to scale.data if present
+if (!is.null(scdata@assays$RNA@scale.data)) {
+  current_scale_features <- rownames(scdata@assays$RNA@scale.data)
+  new_scale_features <- gene_name_mapping[current_scale_features]
+  new_scale_features[is.na(new_scale_features)] <- current_scale_features[is.na(new_scale_features)]
+  rownames(scdata@assays$RNA@scale.data) <- new_scale_features
+}
+
+head(rownames(scdata@assays$RNA@counts))
+
+saveRDS(scdata, paste0(dirname(results_path), "/Cerebellum_full_seurat_with_gene_symbols.rds"))
+```
+
+
+```{r VERIFY NORMALIZED DATA}
+# Confirms that the counts slot contains raw integer UMI counts and that the data slot
+# contains log-normalized values before downstream analysis.
+cerebellar_seurat_object <- readRDS(paste0(dirname(results_path), "/Cerebellum_full_seurat_with_gene_symbols.rds"))
+
+Assays(cerebellar_seurat_object)
+DefaultAssay(cerebellar_seurat_object)
+
+counts_mat <- GetAssayData(cerebellar_seurat_object, assay = "RNA", slot = "counts")
+counts_mat[1:5, 1:5]
+
+data_mat <- GetAssayData(cerebellar_seurat_object, assay = "RNA", slot = "data")
+identical(counts_mat, data_mat)                 # Expected FALSE: data slot is normalized
+
+all(counts_mat@x == floor(counts_mat@x))        # Expected TRUE: counts are integers
+
+range(counts_mat@x)                             # Raw counts
+range(data_mat@x)                               # Log-normalized values (approximately 0-10)
+```
+
+
+```{r DIMENSIONALITY REDUCTION AND CLUSTERING, fig.show='hide', warning=FALSE, message=FALSE}
+# 2,000 highly variable genes (vst), PCA, UMAP on PCs 1-20, SNN graph on PCs 1-20,
+# and Leiden clustering at resolution 0.1. No batch integration was applied.
+cerebellar_seurat_object <- readRDS(paste0(dirname(results_path), "/Cerebellum_full_seurat_with_gene_symbols.rds"))
+DefaultAssay(object = cerebellar_seurat_object) <- "RNA"
+
+cerebellar_seurat_object <- FindVariableFeatures(cerebellar_seurat_object, selection.method = "vst", nfeatures = 2000)
+cerebellar_seurat_object <- ScaleData(cerebellar_seurat_object)
+cerebellar_seurat_object <- RunPCA(cerebellar_seurat_object, features = VariableFeatures(cerebellar_seurat_object), verbose = T)
+cerebellar_seurat_object <- RunUMAP(cerebellar_seurat_object, reduction = "pca", dims = 1:20, verbose = T)
+cerebellar_seurat_object <- FindNeighbors(cerebellar_seurat_object, reduction = "pca", dims = 1:20)
+cerebellar_seurat_object <- FindClusters(cerebellar_seurat_object, resolution = 0.1, algorithm = 4, method = "igraph", random.seed = 1234)
+DimPlot(cerebellar_seurat_object)
+
+saveRDS(cerebellar_seurat_object, file = paste(results_path, "/cerebellar_seurat_object_nd20_nf2000_res0.1.rds", sep = ""))
+```
+
+
+```{r OPTIONAL - CLUSTERING RESOLUTION SWEEP ALL CELLS, eval = run_optional, fig.show='hide', warning=FALSE, message=FALSE}
+# Exploratory: evaluates cluster stability across Leiden resolutions 0.025-0.5 to support
+# the choice of resolution 0.1. Outputs are not shown in the publication.
+cerebellar_seurat_object <- readRDS(paste(results_path, "/cerebellar_seurat_object_nd20_nf2000_res0.1.rds", sep = ""))
+
+Resolution.List = c(0.025, 0.05, 0.075, 0.1, 0.125, 0.15, 0.175, 0.2, 0.225, 0.25, 0.275, 0.3, 0.325, 0.35, 0.375, 0.4, 0.425, 0.45, 0.475, 0.5)
+for (res in Resolution.List)
+{
+  cat(paste("clustering starting for resolution ", res, "\n", sep = ""))
+  cerebellar_seurat_object <- FindClusters(cerebellar_seurat_object, resolution = res, algorithm = 4, method = "igraph", random.seed = 1234)
+}
+
+res_columns <- grep("^RNA_snn_res\\.", colnames(cerebellar_seurat_object@meta.data), value = TRUE)
+pdf(file = paste0(results_path, "/RNA_cluster_resolutions", ".pdf"), width = 12, height = 9)
+for (res in res_columns) {
+  print(res)
+  Idents(cerebellar_seurat_object) <- cerebellar_seurat_object@meta.data[[res]]
+  p <- DimPlot(cerebellar_seurat_object, reduction = "umap", label = TRUE) + ggtitle(res)
+  print(p)
+}
+dev.off()
+
+pdf(file = paste(results_path, "/All_cells_RNA_clustree.pdf", sep = ""), width = 60, height = 60)
+clustree(cerebellar_seurat_object, prefix = "RNA_snn_res.")
+clustree(cerebellar_seurat_object, prefix = "RNA_snn_res.", node_colour = "sc3_stability")
+dev.off()
+```
+
+
+```{r CELL TYPE ANNOTATION}
+# Clusters (resolution 0.1) were annotated using established marker genes:
+# granule cells (Atoh1, Insm1, Barhl1), interneurons (Pax2, Gad1), astrocytes (Aldoc, Aqp4),
+# microglia (P2ry12, Sall1), oligodendrocytes (Olig1, Olig2), Purkinje cells (Calb1, Pcp2),
+# endothelial cells (Pecam1, Cdh5), and muscle-like cells (Myog, Myod1, Myh3).
+# GC1 consists predominantly of control cells; GC2 and MLC consist almost entirely of mutant cells.
+cerebellar_seurat_object <- readRDS(paste(results_path, "/cerebellar_seurat_object_nd20_nf2000_res0.1.rds", sep = ""))
+Idents(cerebellar_seurat_object) <- cerebellar_seurat_object$RNA_snn_res.0.1
+
+cerebellar_seurat_object$celltype <- recode(as.character(cerebellar_seurat_object$RNA_snn_res.0.1),
+                                            "1"  = "Granule cell 1 (GC1)",
+                                            "2"  = "Granule cell 2 (GC2)",
+                                            "3"  = "Interneuron (IN)",
+                                            "5"  = "Astrocyte (AS)",
+                                            "4"  = "Muscle-like cell (MLC)",
+                                            "10" = "Purkinje cell (PC)",
+                                            "6"  = "Oligodendrocytes (OL)",
+                                            "8"  = "Endothelial cell (EC)",
+                                            "7"  = "Microglia (MG)",
+                                            "9"  = "Endothelial cell (EC)"
+)
+
+celltype_colors <- c(
+  "Granule cell 1 (GC1)"   = "#f8766d",
+  "Granule cell 2 (GC2)"   = "#d39200",
+  "Interneuron (IN)"       = "#93aa01",
+  "Astrocyte (AS)"         = "#00b9e3",
+  "Muscle-like cell (MLC)" = "#ff61c3",
+  "Purkinje cell (PC)"     = "#efc8fd",
+  "Oligodendrocytes (OL)"  = "#00ba38",
+  "Endothelial cell (EC)"  = "#629dff",
+  "Microglia (MG)"         = "#00c19f"
+)
+
+Idents(cerebellar_seurat_object) <- cerebellar_seurat_object$celltype
+
+# Fig. 4J: annotated UMAP of all cells
+pdf(file = paste(results_path, "/Cell_type_dimplot.pdf", sep = ""), width = 12, height = 9)
+DimPlot(cerebellar_seurat_object, label = FALSE, cols = celltype_colors, pt.size = 0.5)
+DimPlot(cerebellar_seurat_object, label = TRUE,  cols = celltype_colors, pt.size = 0.5)
+dev.off()
+
+# Cell counts per cell type per sample. Per-animal proportions plotted in fig. S6B and C
+# are derived from this table.
+write.csv(table(cerebellar_seurat_object$celltype, cerebellar_seurat_object$samples),
+          paste(results_path, "/Celltypes_by_samples.csv", sep = ""))
+
+saveRDS(cerebellar_seurat_object, file = paste(results_path, "/cerebellar_seurat_object_nd20_nf2000_res0.1_annotated.rds", sep = ""))
+```
+
+
+```{r CELL CYCLE SCORING}
+# Cell-cycle phase was inferred with CellCycleScoring using the cc.genes.updated.2019
+# S and G2/M gene sets, converted to title case for mouse gene nomenclature.
+cerebellar_seurat_object <- readRDS(paste(results_path, "/cerebellar_seurat_object_nd20_nf2000_res0.1_annotated.rds", sep = ""))
+
+desired_order <- c(
+  "Granule cell 1 (GC1)",
+  "Granule cell 2 (GC2)",
+  "Interneuron (IN)",
+  "Oligodendrocytes (OL)",
+  "Microglia (MG)",
+  "Astrocyte (AS)",
+  "Endothelial cell (EC)",
+  "Purkinje cell (PC)",
+  "Muscle-like cell (MLC)"
+)
+cerebellar_seurat_object$celltype <- factor(cerebellar_seurat_object$celltype, levels = desired_order)
+
+mm10.s.genes   <- str_to_title(cc.genes.updated.2019$s.genes)
+mm10.g2m.genes <- str_to_title(cc.genes.updated.2019$g2m.genes)
+
+cerebellar_seurat_object <- CellCycleScoring(cerebellar_seurat_object, s.features = mm10.s.genes, g2m.features = mm10.g2m.genes)
+
+pdf(file = paste(results_path, "/cell_cycle_phases.pdf", sep = ""), width = 12, height = 9)
+DimPlot(cerebellar_seurat_object, group.by = "Phase")
+dev.off()
+
+saveRDS(cerebellar_seurat_object, file = paste(results_path, "/cerebellar_seurat_object_nd20_nf2000_res0.1_annotated_with_cc_score.rds", sep = ""))
+```
+
+
+```{r CELL TYPE COMPOSITION ANALYSIS}
+cerebellar_seurat_object <- readRDS(paste(results_path, "/cerebellar_seurat_object_nd20_nf2000_res0.1_annotated_with_cc_score.rds", sep = ""))
+
+# Sample-to-group assignments.
+# Condition: control animals from both lines are labelled "Control".
+# New_condition: controls are kept separate by mouse line.
+condition_map <- c(
+  "Insm1-CTRL1-ALL-LOBS"      = "Control",
+  "Insm1-CTRL2-w_o-LOB-IX-X"  = "Control",
+  "Insm1-KO1-ALL-LOBS"        = "Insm1_Mutant",
+  "Insm1-KO2-w_o-LOB-IX-X"    = "Insm1_Mutant",
+  "Insm1-KO3-w_o-LOB-IX-X"    = "Insm1_Mutant",
+  "Tead12-CTRL1-ALL-LOBS"     = "Control",
+  "Tead12-CTRL2-w_o-LOB-IX-X" = "Control",
+  "Tead12-KO1-ALL-LOBS"       = "Tead_Mutant",
+  "Tead12-KO2-w_o-LOB-IX-X"   = "Tead_Mutant",
+  "Tead12-KO3-w_o-LOB-IX-X"   = "Tead_Mutant"
+)
+
+new_condition_map <- c(
+  "Insm1-CTRL1-ALL-LOBS"      = "Insm1_Control",
+  "Insm1-CTRL2-w_o-LOB-IX-X"  = "Insm1_Control",
+  "Insm1-KO1-ALL-LOBS"        = "Insm1_Mutant",
+  "Insm1-KO2-w_o-LOB-IX-X"    = "Insm1_Mutant",
+  "Insm1-KO3-w_o-LOB-IX-X"    = "Insm1_Mutant",
+  "Tead12-CTRL1-ALL-LOBS"     = "Tead_Control",
+  "Tead12-CTRL2-w_o-LOB-IX-X" = "Tead_Control",
+  "Tead12-KO1-ALL-LOBS"       = "Tead_Mutant",
+  "Tead12-KO2-w_o-LOB-IX-X"   = "Tead_Mutant",
+  "Tead12-KO3-w_o-LOB-IX-X"   = "Tead_Mutant"
+)
+
+# Samples not listed in the maps are labelled "None"
+samples_chr <- as.character(cerebellar_seurat_object$samples)
+cerebellar_seurat_object$Condition     <- ifelse(samples_chr %in% names(condition_map),     unname(condition_map[samples_chr]),     "None")
+cerebellar_seurat_object$New_condition <- ifelse(samples_chr %in% names(new_condition_map), unname(new_condition_map[samples_chr]), "None")
+table(cerebellar_seurat_object$samples, cerebellar_seurat_object$New_condition)   # Verify assignments
+
+Idents(cerebellar_seurat_object) <- cerebellar_seurat_object$celltype
+
+desired_order <- c(
+  "Granule cell 1 (GC1)",
+  "Granule cell 2 (GC2)",
+  "Interneuron (IN)",
+  "Oligodendrocytes (OL)",
+  "Microglia (MG)",
+  "Astrocyte (AS)",
+  "Endothelial cell (EC)",
+  "Purkinje cell (PC)",
+  "Muscle-like cell (MLC)"
+)
+cerebellar_seurat_object$celltype <- factor(cerebellar_seurat_object$celltype, levels = desired_order)
+
+# Fig. S6A: UMAP split by genotype
+pdf(file = paste(results_path, "/Split_dimplot_by_condition.pdf", sep = ""), width = 12, height = 9)
+DimPlot(cerebellar_seurat_object, split.by = "New_condition", ncol = 2)
+dev.off()
+
+# Fig. S6B and C: differential cell-type proportion testing with propeller.
+# Output tables contain per-cell-type proportions, test statistics, and FDR values.
+Idents(cerebellar_seurat_object) <- cerebellar_seurat_object$Condition
+Tead_seurat <- subset(cerebellar_seurat_object, idents = c("Tead_Mutant", "Control"))
+diff_abundance_stat_tead <- propeller(clusters = Tead_seurat$celltype, sample = Tead_seurat$samples, group = Tead_seurat$Condition)
+write.csv(diff_abundance_stat_tead, paste0(results_path, "/diff_abundance_stat_tead.csv"))
+
+Idents(cerebellar_seurat_object) <- cerebellar_seurat_object$Condition
+Insm1_seurat <- subset(cerebellar_seurat_object, idents = c("Insm1_Mutant", "Control"))
+diff_abundance_stat_insm1 <- propeller(clusters = Insm1_seurat$celltype, sample = Insm1_seurat$samples, group = Insm1_seurat$Condition)
+write.csv(diff_abundance_stat_insm1, paste0(results_path, "/diff_abundance_stat_insm1.csv"))
+
+saveRDS(cerebellar_seurat_object, file = paste(results_path, "/cerebellar_seurat_object_nd20_nf2000_res0.1_annotated_with_cc_score_and_condition_column.rds", sep = ""))
+```
+
+
+```{r OPTIONAL - MARKER GENE VISUALISATION, eval = run_optional}
+# Diagnostic feature and violin plots of marker genes supporting cell type annotation.
+# Not shown in the publication.
+cerebellar_seurat_object <- readRDS(paste(results_path, "/cerebellar_seurat_object_nd20_nf2000_res0.1_annotated_with_cc_score_and_condition_column.rds", sep = ""))
+
+# Feature plots of canonical and candidate marker genes across all cells
+pdf(file = paste0(results_path, "/FeaturePlots", ".pdf"), width = 12, height = 9)
+FeaturePlot(cerebellar_seurat_object, features = c("S100b", "Olig1", "Olig2"))
+FeaturePlot(cerebellar_seurat_object, features = c("Aldoc", "Aqp4"))
+FeaturePlot(cerebellar_seurat_object, features = c("P2ry12", "Ptprc", "Sall1"))
+FeaturePlot(cerebellar_seurat_object, features = c("Pdgfrb", "Pecam1", "Cdh5"))
+FeaturePlot(cerebellar_seurat_object, features = c("Calb1", "Pcp2", "Gfap"))
+FeaturePlot(cerebellar_seurat_object, features = c("Myog", "Myod1", "Myh3"))
+FeaturePlot(cerebellar_seurat_object, features = c("Pax2", "Gad1"))
+FeaturePlot(cerebellar_seurat_object, features = c("Atoh1", "Insm1", "Nhlh1", "Barhl1"))
+FeaturePlot(cerebellar_seurat_object, features = c("Cntnap2", "Tenm1", "Slit3"))
+FeaturePlot(cerebellar_seurat_object, features = c("Slc9a9", "Dock2", "Csf1r", "Fli1"))
+dev.off()
+
+# Stacked violin plot of marker gene expression by annotated cell type
+pdf(file = paste(results_path, "/Vlnplot.pdf", sep = ""), width = 8, height = 10)
+VlnPlot(cerebellar_seurat_object, features = c("Atoh1", "Insm1", "Nhlh1", "Barhl1",
+                                               "Pax2", "Gad1",
+                                               "S100b", "Olig1", "Olig2",
+                                               "P2ry12", "Ptprc", "Sall1",
+                                               "Aldoc", "Aqp4",
+                                               "Pdgfrb", "Pecam1", "Cdh5",
+                                               "Calb1", "Pcp2", "Gfap",
+                                               "Myog", "Myod1", "Myh3"), group.by = "celltype",
+        combine = TRUE, stack = TRUE, pt.size = 0, flip = TRUE) + NoLegend() + xlab("")
+dev.off()
+```
+
+
+```{r SUBSET AND RE-EMBED GC1 GC2 AND MLC AND SIGNATURE SCORING}
+cerebellar_seurat_object <- readRDS(paste(results_path, "/cerebellar_seurat_object_nd20_nf2000_res0.1_annotated_with_cc_score_and_condition_column.rds", sep = ""))
+
+Idents(cerebellar_seurat_object) <- cerebellar_seurat_object$celltype
+
+granulecell_clusters_object <- subset(cerebellar_seurat_object, idents = c("Granule cell 1 (GC1)", "Granule cell 2 (GC2)", "Muscle-like cell (MLC)"))
+DimPlot(granulecell_clusters_object)
+
+# Low-quality cell filtering: distribution of detected features per cell was inspected,
+# and cells with <= 750 detected features were excluded.
+granulecell_clusters_object$Feature_bin <- cut(
+  granulecell_clusters_object$nFeature_RNA,
+  breaks = c(0, 500, 750, 1000, 2000, 4000, Inf),
+  labels = c("0–500", "500–750", "750-1000", "1000–2000", "2000–4000", ">4000")
+)
+
+DimPlot(
+  granulecell_clusters_object,
+  group.by = "Feature_bin",
+  cols = c("grey", "lightblue", "blue", "yellow", "red", "darkred")
+)
+
+table(granulecell_clusters_object$Feature_bin)
+
+granulecell_clusters_object <- subset(granulecell_clusters_object, subset = nFeature_RNA > 750)
+
+DefaultAssay(object = granulecell_clusters_object) <- "RNA"
+
+# Re-embedding: 3,000 highly variable genes, PCs 1-50, UMAP (spread = 1.5),
+# and Leiden clustering at resolution 0.075. Clustering columns inherited from the
+# full dataset are removed first.
+granulecell_clusters_object@meta.data <- granulecell_clusters_object@meta.data[, !grepl("^RNA_snn_res\\.", colnames(granulecell_clusters_object@meta.data))]
+granulecell_clusters_object <- FindVariableFeatures(granulecell_clusters_object, selection.method = "vst", nfeatures = 3000)
+granulecell_clusters_object <- ScaleData(granulecell_clusters_object)
+granulecell_clusters_object <- RunPCA(granulecell_clusters_object, features = VariableFeatures(granulecell_clusters_object), verbose = T)
+granulecell_clusters_object <- RunUMAP(granulecell_clusters_object, reduction = "pca", dims = 1:50, verbose = T, spread = 1.5, min.dist = 0.3)
+granulecell_clusters_object <- FindNeighbors(granulecell_clusters_object, reduction = "pca", dims = 1:50)
+granulecell_clusters_object <- FindClusters(granulecell_clusters_object, resolution = 0.075, algorithm = 4, method = "igraph", random.seed = 1234)
+DimPlot(granulecell_clusters_object)
+
+# Fig. 4N: inferred cell-cycle phases on the re-embedded UMAP
+pdf(file = paste(results_path, "/granulecell_clusters_cell_cycle_phases.pdf", sep = ""), width = 12, height = 9)
+DimPlot(granulecell_clusters_object, group.by = "Phase")
+dev.off()
+
+# Fig. 4L: re-embedded UMAP split by genotype
+pdf(file = paste(results_path, "/Split_dimplot_by_granulecell_condition.pdf", sep = ""), width = 12, height = 9)
+Idents(granulecell_clusters_object) <- granulecell_clusters_object$RNA_snn_res.0.075
+DimPlot(granulecell_clusters_object, split.by = "New_condition", ncol = 2)
+dev.off()
+
+# Fig. 4M: gene signature scores (AddModuleScore).
+# Granule neuron lineage progenitor and differentiation signatures were obtained from
+# published gene lists (ref. 37). The muscle signature (table S2) combines GOBP gene sets
+# GO:0035914, GO:0014856, GO:0048741, GO:0098528, and GO:0060538, excluding genes present
+# in the granule cell signature lists. Gene symbols are converted to title case and
+# restricted to genes detected in the dataset before scoring.
+pdf(file = paste(results_path, "/Progenitor_scoring_new.pdf", sep = ""), width = 12, height = 9)
+GC_diff_1__list <- read.csv(paste0(dirname(results_path), "/Marker_genes_for_scoring/GC_diff_1.csv"), header = F)
+GC_diff_1__list <- str_to_title(GC_diff_1__list$V1)
+GC_diff_1__list <- GC_diff_1__list[GC_diff_1__list %in% getGenes(granulecell_clusters_object)]
+granulecell_clusters_object <- AddModuleScore(granulecell_clusters_object, features = list(GC_diff_1__list), name = "GC_diff_1.score")
+FeaturePlot(granulecell_clusters_object, "GC_diff_1.score1", pt.size = 0.3) + scale_colour_gradientn(colours = rev(brewer.pal(n = 11, name = "RdYlBu")))
+
+GC_diff_2__list <- read.csv(paste0(dirname(results_path), "/Marker_genes_for_scoring/GC_diff_2.csv"), header = F)
+GC_diff_2__list <- str_to_title(GC_diff_2__list$V1)
+GC_diff_2__list <- GC_diff_2__list[GC_diff_2__list %in% getGenes(granulecell_clusters_object)]
+granulecell_clusters_object <- AddModuleScore(granulecell_clusters_object, features = list(GC_diff_2__list), name = "GC_diff_2.score")
+FeaturePlot(granulecell_clusters_object, "GC_diff_2.score1", pt.size = 0.3) + scale_colour_gradientn(colours = rev(brewer.pal(n = 11, name = "RdYlBu")))
+
+GC_diff_combined__list <- read.csv(paste0(dirname(results_path), "/Marker_genes_for_scoring/GC_diff_combined.csv"), header = F)
+GC_diff_combined__list <- str_to_title(GC_diff_combined__list$V1)
+GC_diff_combined__list <- GC_diff_combined__list[GC_diff_combined__list %in% getGenes(granulecell_clusters_object)]
+granulecell_clusters_object <- AddModuleScore(granulecell_clusters_object, features = list(GC_diff_combined__list), name = "GC_diff_combined.score")
+FeaturePlot(granulecell_clusters_object, "GC_diff_combined.score1", pt.size = 0.3) + scale_colour_gradientn(colours = rev(brewer.pal(n = 11, name = "RdYlBu")))
+
+GCP__list <- read.csv(paste0(dirname(results_path), "/Marker_genes_for_scoring/GCP.csv"), header = F)
+GCP__list <- str_to_title(GCP__list$V1)
+GCP__list <- GCP__list[GCP__list %in% getGenes(granulecell_clusters_object)]
+granulecell_clusters_object <- AddModuleScore(granulecell_clusters_object, features = list(GCP__list), name = "GCP.score")
+FeaturePlot(granulecell_clusters_object, "GCP.score1", pt.size = 0.3) + scale_colour_gradientn(colours = rev(brewer.pal(n = 11, name = "RdYlBu")))
+
+Muscle_gene_list <- read.csv(paste0(dirname(results_path), "/Marker_genes_for_scoring/Muscle_genes_for_scoring.csv"), header = F)
+Muscle_gene_list <- str_to_title(Muscle_gene_list$V1)
+Muscle_gene_list <- Muscle_gene_list[Muscle_gene_list %in% getGenes(granulecell_clusters_object)]
+granulecell_clusters_object <- AddModuleScore(granulecell_clusters_object, features = list(Muscle_gene_list), name = "Muscle.score")
+FeaturePlot(granulecell_clusters_object, "Muscle.score1", pt.size = 0.3) + scale_colour_gradientn(colours = rev(brewer.pal(n = 11, name = "RdYlBu")))
+
+dev.off()
+
+saveRDS(granulecell_clusters_object, file = paste(results_path, "/granulecell_clusters_object_with_progenitor_scoring.rds", sep = ""))
+```
+
+
+```{r OPTIONAL - CLUSTERING RESOLUTION SWEEP GC1 GC2 MLC SUBSET, eval = run_optional, fig.show='hide', warning=FALSE, message=FALSE}
+# Exploratory: cluster stability of the re-embedded subset across Leiden resolutions 0.025-0.5.
+# Outputs are not shown in the publication.
+granulecell_clusters_object <- readRDS(paste(results_path, "/granulecell_clusters_object_with_progenitor_scoring.rds", sep = ""))
+
+Resolution.List = c(0.025, 0.05, 0.075, 0.1, 0.125, 0.15, 0.175, 0.2, 0.225, 0.25, 0.275, 0.3, 0.325, 0.35, 0.375, 0.4, 0.425, 0.45, 0.475, 0.5)
+for (res in Resolution.List)
+{
+  cat(paste("clustering starting for resolution ", res, "\n", sep = ""))
+  granulecell_clusters_object <- FindClusters(granulecell_clusters_object, resolution = res, algorithm = 4, method = "igraph", random.seed = 1234)
+}
+
+res_columns <- grep("^RNA_snn_res\\.", colnames(granulecell_clusters_object@meta.data), value = TRUE)
+pdf(file = paste0(results_path, "/granulecell_cluster_resolutions_all", ".pdf"), width = 12, height = 9)
+for (res in res_columns) {
+  Idents(granulecell_clusters_object) <- granulecell_clusters_object@meta.data[[res]]
+  p <- DimPlot(granulecell_clusters_object, reduction = "umap", label = TRUE) + ggtitle(res)
+  print(p)
+}
+dev.off()
+
+pdf(file = paste(results_path, "/granulecell_cells_RNA_clustree.pdf", sep = ""), width = 60, height = 60)
+clustree(granulecell_clusters_object, prefix = "RNA_snn_res.")
+clustree(granulecell_clusters_object, prefix = "RNA_snn_res.", node_colour = "sc3_stability")
+dev.off()
+```
+
+
+```{r FEATURE PLOTS OF RE-EMBEDDED GC1 GC2 AND MLC}
+granulecell_clusters_object <- readRDS(paste(results_path, "/granulecell_clusters_object_with_progenitor_scoring.rds", sep = ""))
+DimPlot(granulecell_clusters_object)
+
+# Fig. 4K: re-embedded UMAP (first page).
+# Fig. 4O: Myod1, Myog, Myh3, and Tnnc2 feature plots.
+genes_of_interest <- c("Myod1", "Myog", "Myh3", "Tnnc2")
+
+pdf(file = paste0(results_path, "/granulecell_featureplots", ".pdf"), width = 8, height = 6)
+DimPlot(granulecell_clusters_object)
+for (gene in genes_of_interest) {
+  print(FeaturePlot(granulecell_clusters_object, gene))
+}
+dev.off()
+```
+
+
+```{r SESSION INFO}
+sessionInfo()
+```
